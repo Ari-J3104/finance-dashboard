@@ -1,0 +1,433 @@
+
+---
+title: "Stock Portfolio Performance and Risk Analysis"
+subtitle: "An Interactive Financial Dashboard"
+author: "Aryan Jain"
+
+format:
+  dashboard:
+    theme: cosmo
+    scrolling: true
+    orientation: rows
+
+server: shiny
+
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+
+
+```{r}
+#| context: setup
+
+library(shiny)
+library(ggplot2)
+library(quantmod)
+
+source("R/stock_engine.R")
+
+dir.create("data/raw", recursive = TRUE, showWarnings = FALSE)
+dir.create("data/processed", recursive = TRUE, showWarnings = FALSE)
+dir.create("data/portfolio", recursive = TRUE, showWarnings = FALSE)
+dir.create("data/forecast", recursive = TRUE, showWarnings = FALSE)
+dir.create("figures/forecast", recursive = TRUE, showWarnings = FALSE)
+```
+
+# {.sidebar}
+
+### Portfolio Builder
+
+Choose any Yahoo Finance-supported stock tickers.
+
+```{r}
+textInput(
+  "tickers", "Stock Tickers",
+  value = "",
+  placeholder = "AAPL, JPM, XOM"
+)
+
+uiOutput("weights_ui")
+
+numericInput(
+  "investment", "Initial Investment ($)",
+  value = 10000, min = 100, step = 1000
+)
+
+dateRangeInput(
+  "analysis_dates", "Historical Analysis Period",
+  start = "2016-01-01",
+  end = Sys.Date(),
+  max = Sys.Date()
+)
+```
+
+### Forecast Settings
+
+```{r}
+selectInput(
+  "horizon", "Forecast Horizon",
+  choices = c(
+    "3 Months" = 63,
+    "6 Months" = 126,
+    "1 Year" = 252,
+    "2 Years" = 504
+  ),
+  selected = 252
+)
+
+numericInput(
+  "simulations", "Number of Simulations",
+  value = 1000, min = 100, max = 10000, step = 500
+)
+
+numericInput(
+  "lookback", "Forecast Training Period (Years)",
+  value = 10, min = 1, max = 40
+)
+
+actionButton(
+  "analyze", "Analyze & Forecast",
+  class = "btn-primary",
+  width = "100%"
+)
+
+textOutput("status_message")
+```
+
+# Portfolio Overview
+
+
+## Row {.flow}
+
+### Historical Portfolio Performance
+
+```{r}
+plotOutput("portfolio_plot", height = "350px")
+```
+
+### Portfolio Holdings
+
+```{r}
+tableOutput("holdings_table")
+```
+
+
+## Row {.flow}
+
+### Portfolio Risk & Performance
+
+```{r}
+tableOutput("risk_table")
+```
+
+# Forecast Comparison
+
+
+## Row {.flow}
+
+### Three-Model Forecast Comparison
+
+```{r}
+plotOutput("comparison_plot", height = "420px")
+```
+
+
+## Row {.flow}
+
+### Forecast Statistics
+
+```{r}
+tableOutput("comparison_table")
+```
+
+# Individual Forecasts
+
+
+## Row {.flow}
+
+### Historical Simulation
+
+```{r}
+plotOutput("historical_plot", height = "350px")
+```
+
+### Monte Carlo Simulation
+
+```{r}
+plotOutput("monte_carlo_plot", height = "350px")
+```
+
+
+## Row {.flow}
+
+### Bayesian Forecast
+
+```{r}
+plotOutput("bayesian_plot", height = "350px")
+```
+
+```{r}
+#| context: server
+
+# Store results for the current user session
+portfolio_state <- reactiveVal(NULL)
+forecast_state <- reactiveVal(NULL)
+status_state <- reactiveVal("Enter stock tickers to begin.")
+
+# Read selected stock tickers
+selected_tickers <- reactive({
+  x <- unlist(strsplit(
+    toupper(input$tickers), ",", fixed = TRUE
+  ))
+
+  x <- unique(trimws(x))
+  x[nzchar(x)]
+})
+
+# Generate customizable portfolio weight inputs
+output$weights_ui <- renderUI({
+
+  tickers <- selected_tickers()
+
+  if (length(tickers) == 0) return(NULL)
+
+  tagList(
+    h4("Portfolio Weights (%)"),
+
+    lapply(tickers, function(ticker) {
+      numericInput(
+        inputId = paste0("weight_", ticker),
+        label = ticker,
+        value = round(100 / length(tickers), 4),
+        min = 0,
+        max = 100,
+        step = 0.01
+      )
+    }),
+
+    helpText("Weights must add up to 100%.")
+  )
+})
+
+# Main interactive analysis
+observeEvent(input$analyze, {
+
+  tickers <- selected_tickers()
+
+  if (length(tickers) == 0) {
+    status_state("Enter at least one stock ticker.")
+    return()
+  }
+
+  weights <- vapply(tickers, function(ticker) {
+    value <- input[[paste0("weight_", ticker)]]
+    if (is.null(value)) NA_real_ else as.numeric(value)
+  }, numeric(1))
+
+  if (any(!is.finite(weights)) ||
+      any(weights < 0) ||
+      abs(sum(weights) - 100) > 0.2) {
+    status_state("Weights must add up to 100%.")
+    return()
+  }
+
+  if (is.null(input$analysis_dates) ||
+      length(input$analysis_dates) != 2 ||
+      anyNA(input$analysis_dates)) {
+    status_state("Select a valid historical date range.")
+    return()
+  }
+
+  portfolio_state(NULL)
+  forecast_state(NULL)
+
+  tryCatch({
+
+    withProgress(message = "Analyzing portfolio", value = 0, {
+
+      # Build portfolio from selected Yahoo Finance stocks
+      p <- analyze_portfolio(
+        tickers = tickers,
+        weights = weights / sum(weights),
+        initial_investment = input$investment,
+        start_date = input$analysis_dates[1],
+        end_date = input$analysis_dates[2],
+        save_outputs = FALSE
+      )
+
+      portfolio_state(p)
+      incProgress(0.25, detail = "Running historical simulation")
+
+      # Historical block bootstrap
+      h <- historical_forecast(
+        portfolio_results = p,
+        initial_investment = input$investment,
+        horizon_days = as.integer(input$horizon),
+        n_simulations = as.integer(input$simulations),
+        lookback_years = input$lookback
+      )
+
+      incProgress(0.25, detail = "Running Monte Carlo")
+
+      # Parametric Monte Carlo
+      m <- monte_carlo_forecast(
+        portfolio_results = p,
+        initial_investment = input$investment,
+        horizon_days = as.integer(input$horizon),
+        n_simulations = as.integer(input$simulations),
+        lookback_years = input$lookback,
+        save_outputs = FALSE
+      )
+
+      incProgress(0.25, detail = "Running Bayesian forecast")
+
+      # Bayesian posterior predictive simulation
+      b <- bayesian_forecast(
+        portfolio_results = p,
+        initial_investment = input$investment,
+        horizon_days = as.integer(input$horizon),
+        n_simulations = as.integer(input$simulations),
+        lookback_years = input$lookback,
+        save_outputs = FALSE
+      )
+
+      # Combine all three models
+      comparison <- compare_forecasts(h, m, b)
+
+      forecast_state(list(
+        historical = h,
+        monte_carlo = m,
+        bayesian = b,
+        comparison = comparison
+      ))
+
+      incProgress(0.25, detail = "Completed")
+    })
+
+    status_state("Portfolio and forecasts updated successfully.")
+
+  }, error = function(e) {
+
+    status_state(paste("Error:", conditionMessage(e)))
+
+    showNotification(
+      conditionMessage(e),
+      type = "error",
+      duration = 12
+    )
+  })
+})
+
+# Sidebar status
+output$status_message <- renderText({
+  status_state()
+})
+
+# Historical portfolio growth
+output$portfolio_plot <- renderPlot({
+
+  req(portfolio_state())
+
+  df <- portfolio_state()$daily
+
+  ggplot(df, aes(date, portfolio_value)) +
+    geom_line(color = "#2471A3", linewidth = 1) +
+    scale_y_continuous(labels = scales::label_dollar()) +
+    labs(
+      x = "Date",
+      y = "Portfolio Value ($)",
+      subtitle = "Historical daily-rebalanced portfolio"
+    ) +
+    theme_minimal(base_size = 13)
+})
+
+# Holdings
+output$holdings_table <- renderTable({
+
+  req(portfolio_state())
+
+  h <- portfolio_state()$holdings
+
+  data.frame(
+    Ticker = h$ticker,
+    `Weight (%)` = round(h$weight_pct, 2),
+    `Annual Volatility (%)` =
+      round(h$annual_volatility_pct, 2),
+    check.names = FALSE
+  )
+
+}, striped = TRUE)
+
+# Risk statistics
+output$risk_table <- renderTable({
+
+  req(portfolio_state())
+
+  s <- portfolio_state()$summary
+
+  data.frame(
+    Metric = c(
+      "Starting Investment",
+      "Ending Portfolio Value",
+      "Annualized Compound Return",
+      "Annualized Volatility",
+      "Daily 95% Value at Risk",
+      "Daily 95% Conditional VaR",
+      "Maximum Drawdown",
+      "Diversification Ratio"
+    ),
+    Value = c(
+      scales::dollar(s$initial_investment),
+      scales::dollar(s$ending_value),
+      paste0(round(s$compound_return_pct, 2), "%"),
+      paste0(round(s$annual_volatility_pct, 2), "%"),
+      paste0(round(s$historical_var_95_pct, 2), "%"),
+      paste0(round(s$historical_cvar_95_pct, 2), "%"),
+      paste0(round(s$maximum_drawdown_pct, 2), "%"),
+      round(s$diversification_ratio, 3)
+    )
+  )
+
+}, striped = TRUE)
+
+# Combined forecast plot
+output$comparison_plot <- renderPlot({
+
+  req(forecast_state())
+
+  print(forecast_state()$comparison$plot)
+})
+
+# Model comparison statistics
+output$comparison_table <- renderTable({
+
+  req(forecast_state())
+
+  df <- forecast_state()$comparison$summary
+
+  df[-1] <- lapply(df[-1], function(x) {
+    round(as.numeric(x), 2)
+  })
+
+  df
+}, striped = TRUE)
+
+# Three individual forecasting plots
+output$historical_plot <- renderPlot({
+  req(forecast_state())
+  print(forecast_state()$historical$plot)
+})
+
+output$monte_carlo_plot <- renderPlot({
+  req(forecast_state())
+  print(forecast_state()$monte_carlo$plot)
+})
+
+output$bayesian_plot <- renderPlot({
+  req(forecast_state())
+  print(forecast_state()$bayesian$plot)
+})
+```

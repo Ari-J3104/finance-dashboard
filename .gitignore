@@ -1,0 +1,13 @@
+.DS_Store
+.Rhistory
+.RData
+.Rproj.user/
+.quarto/
+*_files/
+*.html
+Rplots.pdf
+data/processed/
+data/portfolio/
+data/forecast/
+data/eda/
+figures/
